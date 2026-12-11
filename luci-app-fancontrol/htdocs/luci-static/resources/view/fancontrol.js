@@ -278,10 +278,189 @@ function validateAutoPath(sectionId, value) {
 
 return view.extend({
 	load() {
-		return uci.load('fancontrol');
+		return Promise.all([
+			uci.load('fancontrol'),
+			L.resolveDefault(fs.list('/sys/class/thermal'), []),
+			L.resolveDefault(fs.list('/sys/class/hwmon'), [])
+		]).then(function(data) {
+			const thermalEntries = data[1] || [];
+			const hwmonEntries = data[2] || [];
+			const thermalTasks = [];
+			const coolingTasks = [];
+			const hwmonTasks = [];
+
+			thermalEntries.forEach(function(entry) {
+				const dir = '/sys/class/thermal/' + entry.name;
+				if (/^thermal_zone\d+$/.test(entry.name)) {
+					thermalTasks.push(Promise.all([
+						entry.name,
+						dir + '/temp',
+						L.resolveDefault(fs.trimmed(dir + '/type'), '')
+					]));
+				} else if (/^cooling_device\d+$/.test(entry.name)) {
+					coolingTasks.push(Promise.all([
+						entry.name,
+						dir,
+						L.resolveDefault(fs.trimmed(dir + '/type'), '')
+					]));
+				}
+			});
+
+			hwmonEntries.forEach(function(hw) {
+				if (/^hwmon\d+$/.test(hw.name)) {
+					const dir = '/sys/class/hwmon/' + hw.name;
+					hwmonTasks.push(
+						Promise.all([
+							hw.name,
+							dir,
+							L.resolveDefault(fs.trimmed(dir + '/name'), ''),
+							L.resolveDefault(fs.list(dir), []),
+							L.resolveDefault(fs.trimmed(dir + '/device/model'), '')
+						]).then(function(hwData) {
+							const files = hwData[3] || [];
+							const labelTasks = files
+								.filter(function(f) { return /^temp\d+_label$/.test(f.name); })
+								.map(function(f) {
+									return L.resolveDefault(fs.trimmed(dir + '/' + f.name), '').then(function(val) {
+										return [f.name.replace('_label', '_input'), val];
+									});
+								});
+
+							return Promise.all(labelTasks).then(function(labels) {
+								const labelMap = {};
+								labels.forEach(function(pair) {
+									if (pair[1]) labelMap[pair[0]] = pair[1];
+								});
+								return [hwData[0], hwData[1], hwData[2], files, labelMap, hwData[4]];
+							});
+						})
+					);
+				}
+			});
+
+			return Promise.all([
+				Promise.all(thermalTasks),
+				Promise.all(coolingTasks),
+				Promise.all(hwmonTasks)
+			]);
+		});
 	},
 
-	render() {
+	render(data) {
+		const thermalZones = (data && data[0]) || [];
+		const coolingDevices = (data && data[1]) || [];
+		const hwmonDevices = (data && data[2]) || [];
+
+		let storageIndex = 0;
+
+		function friendlySensorName(rawName, sensorLabel, driveModel) {
+			if (sensorLabel)
+				return sensorLabel; // e.g. "Chassis" from wt69p3/temp1_label
+
+			const lower = (rawName || '').toLowerCase();
+			if (lower === 'drivetemp') {
+				storageIndex++;
+				return driveModel
+					? 'Storage %d (%s)'.format(storageIndex, driveModel)
+					: 'Storage ' + storageIndex;
+			}
+			if (lower.indexOf('mdio') !== -1 || lower.indexOf('eth') !== -1 || lower.indexOf('phy') !== -1)
+				return _('Ethernet');
+			if (lower.indexOf('cpu') !== -1 || lower.indexOf('soc') !== -1 || lower.indexOf('thermal') !== -1)
+				return _('CPU');
+			if (lower.indexOf('wifi') !== -1 || lower.indexOf('wlan') !== -1 || lower.indexOf('mt76') !== -1 || lower.indexOf('ath') !== -1)
+				return _('Wi-Fi');
+
+			return rawName || _('Sensor');
+		}
+
+		// Helper to create a dropdown entry: Friendly Name + subtle path hint
+		function formatChoice(title, path) {
+			return E('span', {}, [
+				title + ' ',
+				E('small', { 'style': 'opacity: 0.7; font-family: monospace;' }, '(' + path + ')')
+			]);
+		}
+
+		const tempOptions = [];
+		const pwmOptions = [];
+		const enableOptions = [];
+		const coolingOptions = [];
+
+		// Collect unique thermal zone types first
+		const zoneTypes = [];
+		thermalZones.forEach(function(tz) {
+			const type = tz[2];
+			if (type && zoneTypes.indexOf(type) === -1)
+				zoneTypes.push(type);
+		});
+
+		const seenTitles = {};
+
+		// Thermal zones -> e.g. "CPU (Zone 0)", "Chassis (Zone 1)"
+		thermalZones.forEach(function(tz) {
+			const zoneId = tz[0], path = tz[1], type = tz[2];
+			const num = zoneId.replace('thermal_zone', '');
+			const title = (type || '').indexOf('chassis') !== -1
+				? _('Chassis')
+				: friendlySensorName(type, '');
+			seenTitles[title] = true;
+			tempOptions.push({
+				path: path,
+				label: formatChoice('%s (Zone %s)'.format(title, num), path)
+			});
+		});
+
+		// Unique hwmon device names that actually expose a pwmN output (e.g. "pwmfan")
+		const pwmHwmonNames = [];
+		hwmonDevices.forEach(function(hw) {
+			const devName = hw[2];
+			const files = hw[3] || [];
+			const hasPwm = files.some(function(f) { return /^pwm\d+$/.test(f.name); });
+			if (devName && hasPwm && pwmHwmonNames.indexOf(devName) === -1)
+				pwmHwmonNames.push(devName);
+		});
+
+		// Cooling devices -> "pwm-fan (Device 0)" + subtle "/sys/class/thermal/cooling_device0"
+		coolingDevices.forEach(function(cd) {
+			const devId = cd[0], path = cd[1], type = cd[2];
+			const num = devId.replace('cooling_device', '');
+			const title = type ? '%s (Device %s)'.format(type, num) : 'Cooling Device ' + num;
+			coolingOptions.push({ path: path, label: formatChoice(title, path) });
+		});
+
+		// Hwmon devices -> skip tempN_input if its device name or friendly title already exists as a thermal_zone
+		hwmonDevices.forEach(function(hw) {
+			const hwId = hw[0], dir = hw[1], devName = hw[2] || hwId, files = hw[3] || [], labelMap = hw[4] || {}, driveModel = hw[5] || '';
+			const isDuplicateZone = zoneTypes.indexOf(devName) !== -1;
+
+			files.forEach(function(f) {
+				let match;
+				const fullPath = dir + '/' + f.name;
+				if ((match = f.name.match(/^temp(\d+)_input$/))) {
+					const title = friendlySensorName(devName, labelMap[f.name], driveModel);
+					if (isDuplicateZone || seenTitles[title])
+						return;
+
+					seenTitles[title] = true;
+					tempOptions.push({
+						path: fullPath,
+						label: formatChoice(title, fullPath)
+					});
+				} else if ((match = f.name.match(/^pwm(\d+)$/))) {
+					pwmOptions.push({
+						path: fullPath,
+						label: formatChoice('%s — PWM %s'.format(devName, match[1]), fullPath)
+					});
+				} else if ((match = f.name.match(/^pwm(\d+)_enable$/))) {
+					enableOptions.push({
+						path: fullPath,
+						label: formatChoice('%s — PWM %s Enable'.format(devName, match[1]), fullPath)
+					});
+				}
+			});
+		});
+
 		let m, s, o;
 		let startTemp, fullTemp, startSpeed, maxSpeed, kickSpeed, kickMs;
 
@@ -381,40 +560,65 @@ return view.extend({
 		o = s.taboption('hardware', form.Value, 'thermal_file', _('Temperature input'));
 		o.default = 'auto';
 		o.rmempty = false;
+		o.value('auto', _('Automatic (CPU / SoC sensor)'));
+		tempOptions.forEach(function(item) {
+			o.value(item.path, item.label);
+		});
 		o.validate = validateAutoPath;
-		o.description = _('Use "auto" to select a CPU or SoC thermal sensor, or enter an absolute thermal zone or hwmon tempN_input path.');
+		o.description = _('Use automatic detection or choose a specific thermal sensor (e.g. /sys/class/thermal/thermal_zone0/temp).');
 
 		o = s.taboption('hardware', form.Value, 'thermal_zone', _('Thermal zone type'));
 		o.default = 'auto';
 		o.rmempty = false;
-		o.description = _('Preferred thermal zone type when temperature input is automatic, for example cpu_top_thermal. Leave as "auto" unless several sensors are available.');
+		o.depends('thermal_file', 'auto');
+		o.value('auto', _('auto (Automatic selection)'));
+		zoneTypes.forEach(function(type) {
+			o.value(type, type);
+		});
+		o.description = _('Preferred thermal zone type when temperature input is automatic (e.g. cpu_thermal). Leave as "auto" unless several sensors are available.');
 
 		o = s.taboption('hardware', form.Value, 'fan_file', _('PWM output'));
 		o.default = 'auto';
 		o.rmempty = false;
+		o.value('auto', _('Automatic (pwmfan / writable PWM)'));
+		pwmOptions.forEach(function(item) {
+			o.value(item.path, item.label);
+		});
 		o.validate = validateAutoPath;
-		o.description = _('Use "auto" to select a writable hwmon pwmN output, or enter its absolute path. cooling_device cur_state is not a PWM output.');
+		o.description = _('Use automatic detection or choose a specific PWM fan output (e.g. /sys/class/hwmon/hwmon0/pwm1).');
 
 		o = s.taboption('hardware', form.Value, 'fan_hwmon', _('Hwmon device name'));
 		o.default = 'auto';
 		o.rmempty = false;
-		o.description = _('Preferred hwmon name when PWM output is automatic. The pwmfan driver is preferred by default.');
+		o.depends('fan_file', 'auto');
+		o.value('auto', _('auto (Automatic selection)'));
+		pwmHwmonNames.forEach(function(name) {
+			o.value(name, name);
+		});
+		o.description = _('Preferred hwmon name when PWM output is automatic (e.g. pwmfan). The pwmfan driver is preferred by default.');
 
 		o = s.taboption('hardware', form.Value, 'enable_file', _('PWM mode control'));
 		o.default = 'auto';
 		o.rmempty = false;
+		o.value('auto', _('Automatic (matching pwm_enable)'));
+		enableOptions.forEach(function(item) {
+			o.value(item.path, item.label);
+		});
 		o.validate = validateAutoPath;
-		o.description = _('Optional pwmN_enable path used to select manual PWM mode. With "auto", the matching control is used when available.');
+		o.description = _('Optional pwmN_enable control used to select manual PWM mode (e.g. /sys/class/hwmon/hwmon0/pwm1_enable).');
 
 		o = s.taboption('hardware', form.Value, 'cooling_device', _('Kernel cooling device'));
 		o.default = 'auto';
-		o.value('auto');
-		o.value('none');
 		o.rmempty = false;
+		o.value('auto', _('Automatic'));
+		o.value('none', _('None (disabled)'));
+		coolingOptions.forEach(function(item) {
+			o.value(item.path, item.label);
+		});
 		o.validate = function(sectionId, value) {
 			return value === 'none' ? true : validateAutoPath(sectionId, value);
 		};
-		o.description = _('Use auto for a single pwm-fan device, an explicit cooling_device path for multiple fans, or none when kernel fan control is already handled elsewhere.');
+		o.description = _('Use automatic for a single pwm-fan device, select a cooling device directory (e.g. /sys/class/thermal/cooling_device0), or choose None when kernel fan control is handled elsewhere.');
 
 		o = s.taboption('hardware', form.Value, 'temp_div', _('Temperature divisor'));
 		o.default = '1000';
