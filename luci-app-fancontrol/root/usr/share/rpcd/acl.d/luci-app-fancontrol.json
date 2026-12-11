@@ -7,7 +7,12 @@
 				"service": [ "list" ]
 			},
 			"file": {
-				"/var/run/fancontrol.status": [ "read" ]
+				"/var/run/fancontrol.status": [ "read" ],
+				"/sys/class/thermal": [ "list" ],
+				"/sys/class/thermal/*": [ "list", "read" ],
+				"/sys/class/hwmon": [ "list" ],
+				"/sys/class/hwmon/*": [ "list", "read" ],
+				"/sys/devices/*": [ "list", "read" ]
 			}
 		},
 		"write": {
